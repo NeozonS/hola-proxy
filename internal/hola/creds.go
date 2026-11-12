@@ -63,17 +63,20 @@ func (c *Client) ensureTunnels(
 			tunnels *ZGetTunnelsResponse
 			lastErr error
 		)
-		txRes, txErr := c.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) bool {
+		txRes, txErr := c.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) (bool, bool) {
 			t, err := c.Tunnels(ctx, logger, country, proxyType, limit, timeout, backoffInitial, backoffDeadline, hc, userUUID)
 			if err != nil {
 				logger.Error("Configuration bootstrap error: %v. Retrying with the fallback mechanism...", err)
 				lastErr = err
-				return false
+				// A missing residential pool is a property of the country,
+				// not of the network path: no fallback agent can change
+				// that verdict, so don't walk the fallback list.
+				return false, errors.Is(err, NoLumPoolError)
 			}
 			tunnels = t
-			return true
+			return true, false
 		})
-		if txErr != nil {
+		if txErr != nil && lastErr == nil {
 			return userUUID, nil, fmt.Errorf("transaction recovery mechanism failure: %w", txErr)
 		}
 		if txRes {
@@ -101,6 +104,12 @@ func (c *Client) ensureTunnels(
 			}
 			sleepBeforeBanRetry(logger, banCooldown)
 		default:
+			// lastErr is the root cause; a fallback-mechanism failure (if
+			// any) is secondary and must not mask it.
+			if txErr != nil {
+				return userUUID, nil, fmt.Errorf(
+					"bootstrap failed (fallback recovery also failed: %v), last error: %w", txErr, lastErr)
+			}
 			return userUUID, nil, fmt.Errorf("all bootstrap attempts failed, last error: %w", lastErr)
 		}
 	}

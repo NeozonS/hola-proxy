@@ -198,17 +198,29 @@ func (c *Client) zgetTunnels(ctx context.Context, hc *http.Client, userUUID stri
 		if len(snippet) > 300 {
 			snippet = snippet[:300] + "..."
 		}
+		if proxyType == "lum" {
+			// For a catalog-valid country an empty residential list means
+			// the country has no lum pool at all — retrying is pointless.
+			// Wraps EmptyResponseError so generic empty-response handling
+			// (e.g. Client.LumCountries probing) keeps matching.
+			return nil, fmt.Errorf("%w: %w (an empty ip_list usually means a -country absent from Hola's catalog): %s",
+				NoLumPoolError, EmptyResponseError, snippet)
+		}
 		return nil, fmt.Errorf("%w (an empty ip_list usually means a -country absent from Hola's catalog or a nonexistent pool for -proxy-type): %s", EmptyResponseError, snippet)
 	}
 	return &tunnels, nil
 }
 
 // EnsureTransaction runs txn with a primary surf client, and on failure
-// retries with each fallback agent in turn. It is the single retry/fallback
-// orchestration point for this package.
-func (c *Client) EnsureTransaction(ctx context.Context, getFBTimeout time.Duration, txn func(context.Context, *http.Client) bool) (bool, error) {
-	if txn(ctx, c.httpClientWithProxy(nil)) {
-		return true, nil
+// retries with each fallback agent in turn. The txn closure returns ok to
+// signal success; stop=true additionally aborts the fallback walk — used
+// when a retry through other proxies provably cannot succeed (e.g. a
+// missing residential pool is a property of the country, not of the network
+// path). It is the single retry/fallback orchestration point for this
+// package.
+func (c *Client) EnsureTransaction(ctx context.Context, getFBTimeout time.Duration, txn func(context.Context, *http.Client) (ok, stop bool)) (bool, error) {
+	if ok, stop := txn(ctx, c.httpClientWithProxy(nil)); ok || stop {
+		return ok, nil
 	}
 
 	fbCtx, cancel := context.WithTimeout(ctx, getFBTimeout)
@@ -220,10 +232,10 @@ func (c *Client) EnsureTransaction(ctx context.Context, getFBTimeout time.Durati
 
 	for _, agent := range fbc.Agents {
 		client := c.httpClientWithProxy(&agent)
-		ok := txn(ctx, client)
+		ok, stop := txn(ctx, client)
 		client.CloseIdleConnections()
-		if ok {
-			return true, nil
+		if ok || stop {
+			return ok, nil
 		}
 	}
 	return false, nil

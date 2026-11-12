@@ -15,6 +15,13 @@ var (
 	// EmptyResponseError is returned by zgettunnels when the agent list is
 	// empty, which usually means the country code is wrong or quota exhausted.
 	EmptyResponseError = errors.New("empty response")
+	// NoLumPoolError is EmptyResponseError for a residential ("lum") pool
+	// request: for a catalog-valid country this means the country has no
+	// residential proxies at all. Retrying cannot fix that, so callers are
+	// expected to short-circuit and offer the list of countries that do
+	// have lum pools (Client.LumCountries). It always wraps
+	// EmptyResponseError so generic empty-response handling keeps working.
+	NoLumPoolError = errors.New("no residential pool in this country")
 )
 
 // TemplateLogin renders the basic-auth login string for a UUID. password is

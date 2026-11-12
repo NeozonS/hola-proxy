@@ -36,3 +36,6 @@ Thumbs.db
 # Tooling caches and assistants
 .claude/
 .playwright-mcp/
+
+# ZCode assistant state
+.zcode/

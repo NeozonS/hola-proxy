@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -228,8 +229,10 @@ func run() int {
 
 	try := retryPolicy(args.initRetries, args.initRetryInterval, mainLogger)
 
-	// list-countries doesn't need Chrome/extension version detection.
-	if args.listCountries {
+	// list-countries doesn't need Chrome/extension version detection —
+	// except for residential pools: enumerating lum pools talks to
+	// zgettunnels, which requires the fully configured client.
+	if args.listCountries && args.proxyType != "lum" {
 		client := hola.NewClient(hola.Config{
 			Dialer:  dialer,
 			RootCAs: caPool,
@@ -242,10 +245,18 @@ func run() int {
 	// Fail fast on a -country Hola doesn't serve instead of retrying an
 	// empty zgettunnels response forever. The catalog lookup doesn't need
 	// the impersonated client, so a lightweight one is enough here.
-	if err := validateCountry(hola.NewClient(hola.Config{Dialer: dialer, RootCAs: caPool}), try, mainLogger, args.country, args.timeout); err != nil {
-		mainLogger.Critical("%v", err)
-		pauseOnError(mainLogger)
-		return 9
+	// Skipped for -list-countries: there is no target country to validate.
+	if !args.listCountries {
+		if err := validateCountry(hola.NewClient(hola.Config{Dialer: dialer, RootCAs: caPool}), try, mainLogger, args.country, args.timeout); err != nil {
+			mainLogger.Critical("%v", err)
+			var uce *unknownCountryError
+			if errors.As(err, &uce) {
+				fmt.Fprintln(os.Stderr, "")
+				fmt.Fprintln(os.Stderr, "Available countries:")
+				printCountryList(os.Stderr, uce.Available)
+			}
+			return 9
+		}
 	}
 
 	userAgent := surfclient.ChromeWindowsUA()
@@ -283,6 +294,10 @@ func run() int {
 		ExtVer:    args.extVer,
 	})
 
+	if args.listCountries {
+		return printLumCountries(client, mainLogger, args.timeout)
+	}
+
 	if args.listProxies {
 		return printProxies(client, try, mainLogger, args.country, args.proxyType, args.limit, args.timeout, args.backoffInitial, args.backoffDeadline)
 	}
@@ -316,6 +331,14 @@ func run() int {
 		if errors.Is(err, hola.PermanentBanError) {
 			mainLogger.Critical("Hola permanently banned this IP/identity. Options: wait it out, " +
 				"route the API through another proxy with -proxy, or change your external IP address.")
+		}
+		// A catalog-valid country with no residential pool surfaces as
+		// NoLumPoolError. Show which countries DO have residential proxies
+		// instead of leaving the user guessing.
+		if errors.Is(err, hola.NoLumPoolError) {
+			mainLogger.Critical("Country %q has no residential (lum) pool.", args.country)
+			fmt.Fprintln(os.Stderr, "")
+			printLumCountries(client, mainLogger, args.timeout)
 		}
 		return 4
 	}
@@ -363,15 +386,31 @@ func run() int {
 }
 
 func main() {
-	os.Exit(run())
+	code := run()
+	// Keep the window open after a fatal error when this process owns its
+	// console (launched by double-click in Explorer), so the message can be
+	// read. Terminal sessions stay untouched.
+	if code != 0 && ownsConsole() {
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Press Enter to close this window...")
+		waitEnterOrTimeout(2 * time.Minute)
+	}
+	os.Exit(code)
 }
 
-// pauseOnError keeps the console window open for a minute after a fatal
-// startup error: when the binary is launched by double-clicking, the window
-// would otherwise close before the message can be read. Ctrl+C exits sooner.
-func pauseOnError(logger *applog.CondLogger) {
-	logger.Warning("Exiting in a minute so the error stays readable; press Ctrl+C to quit sooner...")
-	time.Sleep(time.Minute)
+// waitEnterOrTimeout blocks until stdin delivers a line, EOF, or the timeout
+// elapses — whatever comes first. stdin delivery is the normal path for a
+// double-clicked console; the timeout is a safety net for exotic setups.
+func waitEnterOrTimeout(d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+	}
 }
 
 func retryPolicy(retries int, retryInterval time.Duration, logger *applog.CondLogger) func(string, func() error) error {
@@ -399,6 +438,12 @@ func retryPolicy(retries int, retryInterval time.Duration, logger *applog.CondLo
 				// identities on every retry — that only extends the ban.
 				logger.Critical("Action %q failed with a temporary ban; not retrying. "+
 					"Wait for the ban to lift before trying again", name)
+				return err
+			}
+			if errors.Is(err, hola.NoLumPoolError) {
+				// A missing residential pool won't appear by retrying; the
+				// caller prints the list of countries that do have lum.
+				logger.Critical("Action %q failed: the requested country has no residential (lum) pool; not retrying", name)
 				return err
 			}
 			logger.Warning("Action %q failed: %v", name, err)
