@@ -23,6 +23,7 @@ import (
 	"github.com/NeozonS/hola-proxy/internal/dns"
 	"github.com/NeozonS/hola-proxy/internal/hola"
 	applog "github.com/NeozonS/hola-proxy/internal/log"
+	"github.com/NeozonS/hola-proxy/internal/opera"
 	"github.com/NeozonS/hola-proxy/internal/proxy"
 	"github.com/NeozonS/hola-proxy/internal/surfclient"
 	"github.com/NeozonS/hola-proxy/internal/tunnel"
@@ -82,6 +83,9 @@ type CLIArgs struct {
 	userAgent                            *string
 	banCooldown                          time.Duration
 	logFile                              string
+	opera                                bool
+	operaCountry, operaSelection         string
+	operaRefresh, operaRefreshRetry      time.Duration
 }
 
 func parseArgs() CLIArgs {
@@ -106,6 +110,13 @@ func parseArgs() CLIArgs {
 		"cooldown between Hola API attempts after a temporary ban (randomized +/-50%). "+
 			"Hammering the API while banned only extends the ban")
 	flag.StringVar(&args.logFile, "log-file", "", "append log output to this file (in addition to stderr)")
+	flag.BoolVar(&args.opera, "opera", false, "route all traffic through the embedded Opera VPN (SurfEasy) egress. "+
+		"Bypasses Hola source-country geo-blocks (e.g. RU/BY): Hola sees a shared Opera exit IP")
+	flag.StringVar(&args.operaCountry, "opera-country", "EU", "opera egress location: EU, AMERICA, ASIA or a country code")
+	flag.StringVar(&args.operaSelection, "opera-selection", "fastest", "opera endpoint selection policy: first, random or fastest")
+	flag.DurationVar(&args.operaRefresh, "opera-refresh", opera.DefaultRefresh, "opera login refresh interval")
+	flag.DurationVar(&args.operaRefreshRetry, "opera-refresh-retry", opera.DefaultRefreshRetry,
+		"retry interval after a failed opera login refresh")
 	flag.StringVar(&args.proxyType, "proxy-type", "direct", "proxy type: direct or lum")
 	flag.StringVar(&args.resolver, "resolver", "https://cloudflare-dns.com/dns-query",
 		"DNS/DoH/DoT resolver to workaround Hola blocked hosts. "+
@@ -182,6 +193,7 @@ func run() int {
 	mainLogger := applog.NewCondLogger(log.New(logWriter, "MAIN    : ", log.LstdFlags|log.Lshortfile), args.verbosity)
 	credLogger := applog.NewCondLogger(log.New(logWriter, "CRED    : ", log.LstdFlags|log.Lshortfile), args.verbosity)
 	proxyLogger := applog.NewCondLogger(log.New(logWriter, "PROXY   : ", log.LstdFlags|log.Lshortfile), args.verbosity)
+	operaLogger := applog.NewCondLogger(log.New(logWriter, "OPERA   : ", log.LstdFlags|log.Lshortfile), args.verbosity)
 
 	var dialer core.ContextDialer = &net.Dialer{
 		Timeout:   30 * time.Second,
@@ -228,6 +240,33 @@ func run() int {
 	}
 
 	try := retryPolicy(args.initRetries, args.initRetryInterval, mainLogger)
+
+	// With -opera, all hola-proxy traffic (Hola API, fallback agents, zagent
+	// tunnels) egresses through the embedded Opera VPN (SurfEasy) client, so
+	// Hola sees a shared Opera exit IP instead of the local one. This is the
+	// workaround for Hola's source-country geo-blocks (e.g. RU/BY). When
+	// -proxy is also set, it stays the first hop: SurfEasy API and upstream
+	// connections are dialed through it.
+	if args.opera {
+		egress, err := opera.NewEgress(opera.Options{
+			Country:         args.operaCountry,
+			ServerSelection: args.operaSelection,
+			Underlying:      dialer,
+			CAPool:          caPool,
+			Logger:          operaLogger,
+			Timeout:         args.timeout,
+			Refresh:         args.operaRefresh,
+			RefreshRetry:    args.operaRefreshRetry,
+			Retry:           try,
+		})
+		if err != nil {
+			mainLogger.Critical("Unable to initialize Opera egress: %v", err)
+			return 17
+		}
+		defer egress.Close()
+		dialer = egress
+		mainLogger.Info("Routing all traffic through Opera egress %s (geo %s)", egress.Endpoint(), args.operaCountry)
+	}
 
 	// list-countries doesn't need Chrome/extension version detection —
 	// except for residential pools: enumerating lum pools talks to

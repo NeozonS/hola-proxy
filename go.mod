@@ -4,6 +4,7 @@ go 1.27
 
 require (
 	github.com/AdguardTeam/dnsproxy v0.81.4
+	github.com/Snawoot/go-http-digest-auth-client v1.1.3
 	github.com/campoy/unique v0.0.0-20180121183637-88950e537e7e
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/enetx/http v1.0.29
