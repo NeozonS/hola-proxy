@@ -37,6 +37,18 @@ var fallbackConfURLs = []string{
 
 var loginTemplate = template.Must(template.New("LOGIN_TEMPLATE").Parse("user-uuid-{{.uuid}}-is_prem-{{.prem}}"))
 
+// BanEscape lets the bootstrap leave a banned egress path. Hola's ban verdicts
+// follow the source IP, so switching the path (another Opera VPN exit, say)
+// is the only remedy that works: a fresh UUID or another fallback agent does
+// not lift them.
+type BanEscape interface {
+	// Switch moves to a path not tried since the last Reset and reports
+	// whether it did (false once every path has been tried).
+	Switch() bool
+	// Reset forgets the tried paths, so later Switches may use them again.
+	Reset()
+}
+
 // Config carries everything required to construct a Client. Dialer is
 // typically set; RootCAs, ExtVer and UserAgent are optional. An empty
 // UserAgent keeps the UA from the Windows Chrome impersonate profile so it
@@ -46,6 +58,11 @@ type Config struct {
 	Dialer    core.ContextDialer
 	RootCAs   *x509.CertPool
 	ExtVer    string
+	// BanEscape, when set, is consulted by the bootstrap on every ban verdict:
+	// the egress is switched and the attempt repeated with the same identity
+	// instead of walking the fallback agents through the banned path. Nil
+	// keeps the legacy behaviour.
+	BanEscape BanEscape
 }
 
 // Client is the per-process Hola API client. It is safe for concurrent use.
@@ -79,4 +96,24 @@ func (c *Client) UserAgent() string {
 // ExtVer returns the configured extension version.
 func (c *Client) ExtVer() string {
 	return c.cfg.ExtVer
+}
+
+// CanEscapeBan reports whether an alternate egress path is configured, i.e.
+// whether a ban verdict can be answered by switching the path.
+func (c *Client) CanEscapeBan() bool {
+	return c.cfg.BanEscape != nil
+}
+
+// EscapeBan switches the egress to a path not tried since the last reset and
+// reports whether the caller should retry through it. It never sleeps; pacing
+// is the caller's job.
+func (c *Client) EscapeBan() bool {
+	return c.CanEscapeBan() && c.cfg.BanEscape.Switch()
+}
+
+// resetBanEscape lets a later EscapeBan reuse the paths already tried.
+func (c *Client) resetBanEscape() {
+	if c.CanEscapeBan() {
+		c.cfg.BanEscape.Reset()
+	}
 }

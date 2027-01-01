@@ -3,9 +3,9 @@
 //
 //   - ProxyDialer:     CONNECT to a Hola agent over TLS, with hideSNI support
 //   - PlaintextDialer: TLS-wrap an existing socket without going through
-//                      CONNECT, used for the request-side transport
+//     CONNECT, used for the request-side transport
 //   - RetryDialer:     wrap another dialer and re-resolve hostnames blocked
-//                      by upstream
+//     by upstream
 package tunnel
 
 import "errors"

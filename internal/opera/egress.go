@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -108,11 +110,36 @@ func (o *Options) fillDefaults() error {
 // dialer. Credentials are re-read from the SEClient on every dial, which
 // makes the background login refresh effective for all new connections.
 type Egress struct {
-	client   *seclient.SEClient
-	current  atomic.Pointer[dialer.ContextDialer]
-	endpoint atomic.Pointer[string]
-	cancel   context.CancelFunc
+	client     *seclient.SEClient
+	current    atomic.Pointer[dialer.ContextDialer]
+	endpoint   atomic.Pointer[string]
+	cancel     context.CancelFunc
+	logger     *applog.CondLogger
+	underlying core.ContextDialer
+	caPool     *x509.CertPool
+	timeout    time.Duration
+
+	switchMux sync.Mutex
+	// endpoints is the pool of nodes discovered so far — the configured geo
+	// first, other geos appended by Switch once every node is banned — and
+	// used is the subset tried since the last Reset. known dedupes addresses
+	// (a node can be served for several geos); geosLoaded tracks the geos
+	// already requested from the API.
+	endpoints  []egressEndpoint
+	used       map[string]bool
+	known      map[string]bool
+	geosLoaded map[string]bool
 }
+
+type egressEndpoint struct {
+	addr string
+	geo  string
+	d    dialer.ContextDialer
+}
+
+// allGeos is the order in which Switch extends the pool once the configured
+// geo has no unbanned node left.
+var allGeos = []string{"EU", "AMERICA", "ASIA"}
 
 // NewEgress performs the full SurfEasy bootstrap: register an anonymous
 // account, register a device, discover endpoints for the requested geo and
@@ -173,6 +200,16 @@ func NewEgress(opts Options) (*Egress, error) {
 		return nil, fmt.Errorf("opera: %w", err)
 	}
 
+	e := &Egress{
+		client:     client,
+		logger:     opts.Logger,
+		underlying: opts.Underlying,
+		caPool:     opts.CAPool,
+		timeout:    opts.Timeout,
+		known:      make(map[string]bool),
+		geosLoaded: map[string]bool{opts.Country: true},
+	}
+
 	var ips []seclient.SEIPEntry
 	err = opts.Retry("opera discover", func() error {
 		reqCtx, reqCl := apiCtx()
@@ -191,26 +228,7 @@ func NewEgress(opts Options) (*Egress, error) {
 		return nil, fmt.Errorf("opera: %w", err)
 	}
 
-	e := &Egress{client: client}
-
-	endpointDialer := func(epAddr string) dialer.ContextDialer {
-		return dialer.NewProxyDialer(
-			dialer.WrapStringToCb(epAddr),
-			dialer.WrapStringToCb(fmt.Sprintf("%s0.%s", opts.Country, proxySuffix)),
-			dialer.WrapStringToCb(""),
-			func() (string, error) {
-				return dialer.BasicAuthHeader(client.GetProxyCredentials()), nil
-			},
-			true, // intermediateWorkaround: add cross-signed missing intermediate
-			opts.CAPool,
-			opts.Underlying,
-		)
-	}
-
-	dialers := make([]dialer.ContextDialer, len(ips))
-	for i, ep := range ips {
-		dialers[i] = endpointDialer(ep.NetAddr())
-	}
+	e.addEndpoints(opts.Country, ips)
 
 	var selected dialer.ContextDialer
 	ss, err := selectionFunc(opts)
@@ -220,15 +238,30 @@ func NewEgress(opts Options) (*Egress, error) {
 	err = opts.Retry("opera endpoint selection", func() error {
 		selCtx, selCl := context.WithTimeout(context.Background(), selectionTimeout)
 		defer selCl()
-		res, serr := ss(selCtx, dialers)
-		if serr != nil {
-			return serr
+		for {
+			res, serr := ss(selCtx, e.dialers())
+			if serr == nil {
+				selected = res
+				return nil
+			}
+			// No node passed the probe (e.g. every SurfEasy node of the geo
+			// answered 500): widen the pool with another geo before the
+			// attempt is given up.
+			e.switchMux.Lock()
+			expanded := e.expandPoolLocked()
+			e.switchMux.Unlock()
+			if !expanded {
+				return serr
+			}
+			e.logger.Warning("No SurfEasy endpoint passed the selection probe (%v); extended the pool, "+
+				"retrying", serr)
 		}
-		selected = res
-		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opera: %w", err)
+	}
+	if selected == nil {
+		return nil, errors.New("opera: endpoint selection returned no dialer")
 	}
 
 	addr := ""
@@ -241,6 +274,7 @@ func NewEgress(opts Options) (*Egress, error) {
 	opts.Logger.Info("Selected SurfEasy endpoint: %s (geo %s)", addr, opts.Country)
 
 	e.current.Store(&selected)
+	e.used = map[string]bool{addr: true}
 
 	refreshCtx, cancel := context.WithCancel(context.Background())
 	e.cancel = cancel
@@ -292,7 +326,10 @@ func (e *Egress) refreshLoop(logger *applog.CondLogger, timeout time.Duration) f
 // upstream proxy. Implements core.ContextDialer.
 func (e *Egress) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	d := e.current.Load()
-	if d == nil {
+	// current holds a pointer to an interface value: a stored pointer to a
+	// nil interface (selection never produced a dialer) must be caught here,
+	// otherwise the call below dereferences a nil interface and panics.
+	if d == nil || *d == nil {
 		return nil, errors.New("opera: egress is not initialized")
 	}
 	return (*d).DialContext(ctx, network, address)
@@ -309,6 +346,127 @@ func (e *Egress) Endpoint() string {
 		return *p
 	}
 	return ""
+}
+
+// addEndpoints appends the nodes of geo to the pool, skipping addresses already
+// known (a node can be served for several geos). Called with switchMux held,
+// or from NewEgress before the Egress is shared.
+func (e *Egress) addEndpoints(geo string, ips []seclient.SEIPEntry) {
+	for _, ip := range ips {
+		addr := ip.NetAddr()
+		if e.known[addr] {
+			continue
+		}
+		e.known[addr] = true
+		e.endpoints = append(e.endpoints, egressEndpoint{
+			addr: addr,
+			geo:  geo,
+			d: dialer.NewProxyDialer(
+				dialer.WrapStringToCb(addr),
+				dialer.WrapStringToCb(fmt.Sprintf("%s0.%s", geo, proxySuffix)),
+				dialer.WrapStringToCb(""),
+				func() (string, error) {
+					return dialer.BasicAuthHeader(e.client.GetProxyCredentials()), nil
+				},
+				true, // intermediateWorkaround: add cross-signed missing intermediate
+				e.caPool,
+				e.underlying,
+			),
+		})
+	}
+}
+
+// dialers returns the dialers of every pooled node, in pool order.
+func (e *Egress) dialers() []dialer.ContextDialer {
+	ds := make([]dialer.ContextDialer, len(e.endpoints))
+	for i, ep := range e.endpoints {
+		ds[i] = ep.d
+	}
+	return ds
+}
+
+// pickUnusedLocked returns a random node not tried since the last Reset.
+func (e *Egress) pickUnusedLocked() (egressEndpoint, bool) {
+	var candidates []egressEndpoint
+	for _, ep := range e.endpoints {
+		if !e.used[ep.addr] {
+			candidates = append(candidates, ep)
+		}
+	}
+	if len(candidates) == 0 {
+		return egressEndpoint{}, false
+	}
+	return candidates[rand.IntN(len(candidates))], true
+}
+
+// expandPoolLocked requests the nodes of the next geo not loaded yet from the
+// SurfEasy API and adds them to the pool, reporting whether a geo was
+// attempted (the caller re-checks for unused nodes). A geo whose discovery
+// fails is not retried in this process: there are only three, and the loop in
+// Switch must terminate.
+func (e *Egress) expandPoolLocked() bool {
+	if e.client == nil {
+		return false
+	}
+	for _, geo := range allGeos {
+		if e.geosLoaded[geo] {
+			continue
+		}
+		e.geosLoaded[geo] = true
+		ctx, cancel := context.WithTimeout(context.Background(), e.timeout)
+		ips, err := e.client.Discover(ctx, fmt.Sprintf("%q,,", geo))
+		cancel()
+		if err != nil {
+			e.logger.Error("Unable to discover SurfEasy endpoints of geo %s: %v", geo, err)
+			return true
+		}
+		e.addEndpoints(geo, ips)
+		e.logger.Info("Extended SurfEasy endpoint pool with geo %s (%d nodes)", geo, len(ips))
+		return true
+	}
+	return false
+}
+
+// Switch moves the egress to another SurfEasy node, chosen at random, and
+// reports whether it did. It is the remedy for Hola's temporary bans, which
+// are keyed to the exit IP: neither a fresh user UUID nor another fallback
+// agent lifts them, another exit does. Once every node of the configured geo
+// has been tried, the pool is extended with the other geos (allGeos). Every
+// node is tried at most once between calls to Reset, so a caller that retries
+// on each ban is bounded by the pool size. It implements hola.BanEscape.
+func (e *Egress) Switch() bool {
+	e.switchMux.Lock()
+	defer e.switchMux.Unlock()
+
+	for {
+		ep, ok := e.pickUnusedLocked()
+		if !ok {
+			e.logger.Warning("Every SurfEasy endpoint tried so far is banned by Hola; extending the pool with another geo")
+			if !e.expandPoolLocked() {
+				return false
+			}
+			continue
+		}
+		e.used[ep.addr] = true
+		d := ep.d
+		e.current.Store(&d)
+		e.endpoint.Store(&ep.addr)
+		e.logger.Info("Switched SurfEasy endpoint to %s (geo %s)", ep.addr, ep.geo)
+		return true
+	}
+}
+
+// Reset forgets which nodes were tried, so a later Switch may use them again —
+// for instance after a ban cooldown, when the bans may have lifted. The node
+// in use stays marked as tried; the pool keeps every geo it was extended with.
+func (e *Egress) Reset() {
+	e.switchMux.Lock()
+	defer e.switchMux.Unlock()
+
+	e.used = make(map[string]bool)
+	if p := e.endpoint.Load(); p != nil {
+		e.used[*p] = true
+	}
 }
 
 // Close stops the background login refresh loop. Established and new

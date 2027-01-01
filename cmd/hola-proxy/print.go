@@ -23,27 +23,33 @@ func fetchCountries(client *hola.Client, try func(string, func() error) error, t
 	var (
 		countries hola.CountryList
 		err       error
-		txRes     bool
-		txErr     error
+		lastErr   error
 	)
 	err = try("list VPN countries", func() error {
-		txRes, txErr = client.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) (bool, bool) {
+		txRes, txErr := client.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) (bool, bool) {
 			ctx1, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
+			var err error
 			countries, err = client.Countries(ctx1, hc)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Transaction error: %v. Retrying with the fallback mechanism...\n", err)
+				lastErr = err
 				return false, false
 			}
 			return true, false
 		})
-		if txErr != nil {
-			return fmt.Errorf("transaction recovery mechanism failure: %w", txErr)
+		if txRes {
+			return nil
 		}
-		if !txRes {
-			return errors.New("all fallback proxies failed")
+		// lastErr is the root cause; a fallback-mechanism failure (if any) is
+		// secondary and must not mask it.
+		if txErr != nil && lastErr != nil {
+			return fmt.Errorf("bootstrap failed (fallback recovery also failed: %v), last error: %w", txErr, lastErr)
 		}
-		return nil
+		if lastErr != nil {
+			return fmt.Errorf("all fallback proxies failed, last error: %w", lastErr)
+		}
+		return txErr
 	})
 	return countries, err
 }
@@ -135,31 +141,39 @@ func printProxies(client *hola.Client, try func(string, func() error) error, log
 		tunnels  *hola.ZGetTunnelsResponse
 		userUUID string
 		err      error
-		txRes    bool
-		txErr    error
 	)
 	err = try("list proxies", func() error {
-		txRes, txErr = client.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) (bool, bool) {
+		for {
+			// One identity per attempt, never per fallback agent: every fresh
+			// UUID is a new "user registration" to Hola, and registration
+			// bursts from one IP are the primary trigger for temporary bans.
 			userUUID = hola.NewUserUUID()
-			tunnels, err = client.Tunnels(ctx, logger, country, proxyType, limit, timeout, backoffInitial, backoffDeadline, hc, userUUID)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Transaction error: %v. Retrying with the fallback mechanism...\n", err)
-				// A missing residential pool won't change with another
-				// fallback agent; stop the walk so the real cause surfaces.
-				return false, errors.Is(err, hola.NoLumPoolError)
+			txRes, txErr := client.EnsureTransaction(context.Background(), timeout, func(ctx context.Context, hc *http.Client) (bool, bool) {
+				tunnels, err = client.Tunnels(ctx, logger, country, proxyType, limit, timeout, backoffInitial, backoffDeadline, hc, userUUID)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Transaction error: %v. Retrying with the fallback mechanism...\n", err)
+					// Neither a missing residential pool nor an unusable egress
+					// (when another path is available) is fixed by another
+					// fallback agent: stop the walk so the real cause surfaces
+					// or the path is switched.
+					return false, errors.Is(err, hola.NoLumPoolError) || (client.CanEscapeBan() && hola.IsExitFailure(err))
+				}
+				return true, false
+			})
+			if txRes {
+				return nil
 			}
-			return true, false
-		})
-		if txErr != nil && err == nil {
-			return fmt.Errorf("transaction recovery mechanism failure: %w", txErr)
-		}
-		if !txRes {
+			// A ban or a refused tunnel follows the egress: retry at once
+			// through another path, with a fresh identity (free — one request
+			// per attempt either way).
+			if hola.IsExitFailure(err) && client.EscapeBan() {
+				continue
+			}
 			if txErr != nil {
 				return fmt.Errorf("bootstrap failed (fallback recovery also failed: %v), last error: %w", txErr, err)
 			}
 			return fmt.Errorf("all fallback proxies failed, last error: %w", err)
 		}
-		return nil
 	})
 	if err != nil {
 		// A catalog-valid country with no residential pool surfaces as

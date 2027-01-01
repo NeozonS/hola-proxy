@@ -85,6 +85,7 @@ func (c *Client) doReq(ctx context.Context, client *http.Client, method, rawURL 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusNoContent:
 	default:
+		resp.Body.Close()
 		return nil, &HTTPError{StatusCode: resp.StatusCode, Status: resp.Status}
 	}
 	body, err := ioutil.ReadAll(resp.Body)
