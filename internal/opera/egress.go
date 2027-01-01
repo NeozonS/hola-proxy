@@ -12,7 +12,6 @@ package opera
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -25,10 +24,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/NeozonS/hola-proxy/internal/chrometls"
 	"github.com/NeozonS/hola-proxy/internal/core"
 	applog "github.com/NeozonS/hola-proxy/internal/log"
 	"github.com/NeozonS/hola-proxy/internal/opera/dialer"
 	"github.com/NeozonS/hola-proxy/internal/opera/seclient"
+	"github.com/NeozonS/hola-proxy/internal/surfclient"
 )
 
 const (
@@ -61,9 +62,15 @@ type Options struct {
 	// discovered upstream proxy endpoints. Typically the process base
 	// dialer — plain net.Dialer, or wrapped by -proxy when that flag is set.
 	Underlying core.ContextDialer
-	// CAPool is used to verify upstream proxy certificates. May be nil
+	// CAPool is used to verify SurfEasy's certificates. May be nil
 	// (system roots).
 	CAPool *x509.CertPool
+	// HideSNI keeps the server name out of the TLS handshakes to SurfEasy's
+	// API and exit nodes, for networks that filter by server name. The API
+	// then answers with a self-signed certificate: its verification is
+	// switched off and it is spoken to over Go's own HTTP stack instead of
+	// the browser's. Off by default: a browser sends the server name.
+	HideSNI bool
 	// Logger receives OPERA-prefixed diagnostics. May be nil.
 	Logger *applog.CondLogger
 	// Timeout bounds every individual SurfEasy API call. Zero means 35s.
@@ -118,6 +125,7 @@ type Egress struct {
 	underlying core.ContextDialer
 	caPool     *x509.CertPool
 	timeout    time.Duration
+	hideSNI    bool
 
 	switchMux sync.Mutex
 	// endpoints is the pool of nodes discovered so far — the configured geo
@@ -150,28 +158,34 @@ func NewEgress(opts Options) (*Egress, error) {
 		return nil, err
 	}
 
-	// The SurfEasy API is reached without SNI and presents a self-signed
-	// certificate; the upstream proxy connection is where real certificate
-	// verification happens (see dialer.ProxyDialer). Mirrors opera-proxy
-	// main.go API transport setup.
-	tlsConfig := &tls.Config{
-		ServerName:         "",
-		InsecureSkipVerify: true, //nolint:gosec // API speaks TLS without SNI/self-signed by design
-	}
-	transport := &http.Transport{
-		DialContext: opts.Underlying.DialContext,
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := opts.Underlying.DialContext(ctx, network, addr)
-			if err != nil {
-				return nil, err
-			}
-			return tls.Client(conn, tlsConfig), nil
-		},
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	// The SurfEasy API is addressed by the browser Opera's network expects:
+	// the impersonated Chrome engine reported as the Opera release built on
+	// it, server name sent, certificate verified against CAPool.
+	api := surfclient.NewOpera(surfclient.Options{
+		Dialer:  opts.Underlying,
+		RootCAs: opts.CAPool,
+		Headers: map[string]string{"Accept": "application/json"},
+	})
+	var transport http.RoundTripper = api.Transport
+	if opts.HideSNI {
+		// Without the server name the API presents a self-signed
+		// certificate for an internal host name: nothing to verify against.
+		// Exit nodes present their regular certificate either way.
+		transport = &http.Transport{
+			DialContext: opts.Underlying.DialContext,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := opts.Underlying.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return chrometls.Default.Handshake(ctx, conn, chrometls.Options{InsecureSkipVerify: true, HTTP1: true})
+			},
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
 	client, err := seclient.NewSEClient(defaultAPILogin, defaultAPISecret, transport)
 	if err != nil {
@@ -206,6 +220,7 @@ func NewEgress(opts Options) (*Egress, error) {
 		underlying: opts.Underlying,
 		caPool:     opts.CAPool,
 		timeout:    opts.Timeout,
+		hideSNI:    opts.HideSNI,
 		known:      make(map[string]bool),
 		geosLoaded: map[string]bool{opts.Country: true},
 	}
@@ -290,11 +305,11 @@ func selectionFunc(opts Options) (dialer.SelectionFunc, error) {
 	case "random":
 		return dialer.SelectRandom, nil
 	case "fastest":
-		return dialer.NewFastestServerSelectionFunc(
-			defaultTestURL,
-			0,
-			&tls.Config{RootCAs: opts.CAPool},
-		), nil
+		return dialer.NewFastestServerSelectionFunc(defaultTestURL, 0, func(d dialer.ContextDialer) *http.Client {
+			// The probe leaves through an exit node: it must look like the
+			// same browser as the traffic that follows it.
+			return surfclient.NewOpera(surfclient.Options{Dialer: d, RootCAs: opts.CAPool})
+		}), nil
 	default:
 		return nil, fmt.Errorf("opera: unknown server selection policy %q (want first/random/fastest)", opts.ServerSelection)
 	}
@@ -358,16 +373,24 @@ func (e *Egress) addEndpoints(geo string, ips []seclient.SEIPEntry) {
 			continue
 		}
 		e.known[addr] = true
+		// The node's name is the SNI a browser would send and what its
+		// certificate is verified against.
+		nodeName := fmt.Sprintf("%s0.%s", geo, proxySuffix)
+		sni := nodeName
+		if e.hideSNI {
+			sni = ""
+		}
 		e.endpoints = append(e.endpoints, egressEndpoint{
 			addr: addr,
 			geo:  geo,
 			d: dialer.NewProxyDialer(
 				dialer.WrapStringToCb(addr),
-				dialer.WrapStringToCb(fmt.Sprintf("%s0.%s", geo, proxySuffix)),
-				dialer.WrapStringToCb(""),
+				dialer.WrapStringToCb(nodeName),
+				dialer.WrapStringToCb(sni),
 				func() (string, error) {
 					return dialer.BasicAuthHeader(e.client.GetProxyCredentials()), nil
 				},
+				dialer.WrapStringToCb(surfclient.OperaWindowsUA()),
 				true, // intermediateWorkaround: add cross-signed missing intermediate
 				e.caPool,
 				e.underlying,

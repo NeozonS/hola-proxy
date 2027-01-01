@@ -1,4 +1,6 @@
 // Ported from github.com/Snawoot/opera-proxy (MIT). See LICENSE in this directory.
+// The client identity (version and User-Agent) follows the impersonated
+// browser instead of the literals the original shipped with.
 package seclient
 
 import (
@@ -14,6 +16,8 @@ import (
 	"sync"
 
 	dac "github.com/Snawoot/go-http-digest-auth-client"
+
+	"github.com/NeozonS/hola-proxy/internal/surfclient"
 )
 
 const (
@@ -50,13 +54,21 @@ type SESettings struct {
 	Endpoints       SEEndpoints
 }
 
+// DefaultSESettings names the Opera desktop release that shares its engine
+// with the impersonated Chrome, so the version SurfEasy reads agrees with
+// the TLS and HTTP/2 of the requests carrying it.
 var DefaultSESettings = SESettings{
-	ClientVersion:   "Stable 114.0.5282.21",
+	ClientVersion:   "Stable " + operaRelease(),
 	ClientType:      "se0316",
-	UserAgent:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 OPR/114.0.0.0",
+	UserAgent:       surfclient.OperaWindowsUA(),
 	DeviceName:      "Opera-Browser-Client",
 	OperatingSystem: "Windows",
 	Endpoints:       DefaultSEEndpoints,
+}
+
+func operaRelease() string {
+	release, _ := surfclient.OperaVersion()
+	return release
 }
 
 type SEClient struct {

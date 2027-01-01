@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/NeozonS/hola-proxy/internal/chrometls"
 	"github.com/NeozonS/hola-proxy/internal/core"
 )
 
@@ -82,6 +83,21 @@ func ProxyDialerFromURL(u *url.URL, caPool *x509.CertPool, userAgent string, nex
 	return NewProxyDialer(address, tlsServerName, userAgent, caPool, auth, false, next), nil
 }
 
+// handshakeProxyTLS wraps conn in the TLS session the impersonated browser
+// sends to a proxy: Chrome's ClientHello, the server name hidden when
+// requested, the certificate always verified against serverName.
+func handshakeProxyTLS(ctx context.Context, conn net.Conn, serverName string, hideSNI bool, roots *x509.CertPool) (net.Conn, error) {
+	sni := serverName
+	if hideSNI {
+		sni = ""
+	}
+	return chrometls.Default.Handshake(ctx, conn, chrometls.Options{
+		SNI:        sni,
+		VerifyName: serverName,
+		Roots:      roots,
+	})
+}
+
 func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6":
@@ -89,7 +105,11 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 		return nil, errors.New("bad network specified for DialContext: only tcp is supported")
 	}
 
-	rawreq, err := d.connectRequest(address)
+	var authHeader string
+	if d.auth != nil {
+		authHeader = d.auth()
+	}
+	rawreq, err := ConnectRequest(address, d.userAgent, authHeader)
 	if err != nil {
 		return nil, err
 	}
@@ -106,14 +126,7 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 	}()
 
 	if d.tlsServerName != "" {
-		// Custom cert verification logic:
-		// DO NOT send SNI extension of TLS ClientHello
-		// DO peer certificate verification against specified servername
-		sni := d.tlsServerName
-		if d.hideSNI {
-			sni = ""
-		}
-		tlsConn, err := handshakeChrome(ctx, conn, sni, d.tlsServerName, d.caPool)
+		tlsConn, err := handshakeProxyTLS(ctx, conn, d.tlsServerName, d.hideSNI, d.caPool)
 		if err != nil {
 			return nil, err
 		}
@@ -144,12 +157,12 @@ func (d *ProxyDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }
 
-// connectRequest renders the CONNECT request header for header in the order
-// Chrome sends it: request line, Host, Proxy-Connection, User-Agent and the
-// credentials last. Everything that lands in a header line is checked for
-// CR, LF and NUL so a crafted target can neither split the request nor
-// inject headers.
-func (d *ProxyDialer) connectRequest(address string) ([]byte, error) {
+// ConnectRequest renders a proxy CONNECT request header for header in the
+// order Chrome sends it: request line, Host, Proxy-Connection, User-Agent
+// and the credentials last. Empty userAgent or authHeader omit the header.
+// Everything that lands in a header line is checked for CR, LF and NUL so a
+// crafted target can neither split the request nor inject headers.
+func ConnectRequest(address, userAgent, authHeader string) ([]byte, error) {
 	if !validHeaderField(address) {
 		return nil, errors.New("invalid CONNECT address")
 	}
@@ -163,16 +176,15 @@ func (d *ProxyDialer) connectRequest(address string) ([]byte, error) {
 	req.WriteString(": ")
 	req.WriteString(address)
 	req.WriteString("\r\nProxy-Connection: keep-alive\r\n")
-	if d.userAgent != "" {
-		if !validHeaderField(d.userAgent) {
+	if userAgent != "" {
+		if !validHeaderField(userAgent) {
 			return nil, errors.New("invalid User-Agent")
 		}
 		req.WriteString("User-Agent: ")
-		req.WriteString(d.userAgent)
+		req.WriteString(userAgent)
 		req.WriteString("\r\n")
 	}
-	if d.auth != nil {
-		authHeader := d.auth()
+	if authHeader != "" {
 		if !validHeaderField(authHeader) {
 			return nil, errors.New("invalid proxy authorization header")
 		}

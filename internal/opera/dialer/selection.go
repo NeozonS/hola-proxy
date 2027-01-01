@@ -1,16 +1,16 @@
 // Ported from github.com/Snawoot/opera-proxy (MIT). See LICENSE in this directory.
+// Reworked: the probing client is supplied by the caller, so the probe leaves
+// through the exit node looking like the same browser as the traffic after it.
 package dialer
 
 import (
 	"context"
-	"crypto/tls"
 	stderrors "errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"strings"
-	"time"
 )
 
 type ServerSelection int
@@ -63,23 +63,12 @@ func SelectRandom(_ context.Context, dialers []ContextDialer) (ContextDialer, er
 	return dialers[rand.IntN(len(dialers))], nil
 }
 
-func probeDialer(ctx context.Context, dialer ContextDialer, url string, dlLimit int64, tlsClientConfig *tls.Config) error {
-	httpClient := http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			DialContext:           dialer.DialContext,
-			TLSClientConfig:       tlsClientConfig,
-			ForceAttemptHTTP2:     true,
-		},
-	}
+func probeDialer(ctx context.Context, client *http.Client, url string, dlLimit int64) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -95,7 +84,10 @@ func probeDialer(ctx context.Context, dialer ContextDialer, url string, dlLimit 
 	return err
 }
 
-func NewFastestServerSelectionFunc(url string, dlLimit int64, tlsClientConfig *tls.Config) SelectionFunc {
+// NewFastestServerSelectionFunc probes every dialer in parallel by fetching
+// url through it and returns the first to answer. newClient builds the HTTP
+// client for one dialer; it is what the probe looks like to the URL's server.
+func NewFastestServerSelectionFunc(url string, dlLimit int64, newClient func(ContextDialer) *http.Client) SelectionFunc {
 	return func(ctx context.Context, dialers []ContextDialer) (ContextDialer, error) {
 		var resErr error
 		ctx, cl := context.WithCancel(ctx)
@@ -104,7 +96,7 @@ func NewFastestServerSelectionFunc(url string, dlLimit int64, tlsClientConfig *t
 		success := make(chan ContextDialer)
 		for _, dialer := range dialers {
 			go func(dialer ContextDialer) {
-				err := probeDialer(ctx, dialer, url, dlLimit, tlsClientConfig)
+				err := probeDialer(ctx, newClient(dialer), url, dlLimit)
 				if err == nil {
 					select {
 					case success <- dialer:

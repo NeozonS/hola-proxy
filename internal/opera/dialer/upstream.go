@@ -1,11 +1,13 @@
 // Ported from github.com/Snawoot/opera-proxy (MIT). See LICENSE in this directory.
+// Reworked: the TLS session to the upstream proxy and the CONNECT request are
+// produced by the shared browser client (chrometls, tunnel.ConnectRequest),
+// so an exit node sees the same browser as everything else this program does.
 package dialer
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -13,11 +15,12 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strings"
 
+	"github.com/NeozonS/hola-proxy/internal/chrometls"
 	"github.com/NeozonS/hola-proxy/internal/core"
+	"github.com/NeozonS/hola-proxy/internal/tunnel"
 )
 
 const (
@@ -69,17 +72,21 @@ type ProxyDialer struct {
 	tlsServerName          stringCb
 	fakeSNI                stringCb
 	auth                   stringCb
+	userAgent              stringCb
 	next                   ContextDialer
 	intermediateWorkaround bool
 	caPool                 *x509.CertPool
 }
 
-func NewProxyDialer(address, tlsServerName, fakeSNI, auth stringCb, intermediateWorkaround bool, caPool *x509.CertPool, nextDialer ContextDialer) *ProxyDialer {
+// NewProxyDialer creates a ProxyDialer. userAgent is sent with the CONNECT
+// request the way a browser does; nil omits the header.
+func NewProxyDialer(address, tlsServerName, fakeSNI, auth, userAgent stringCb, intermediateWorkaround bool, caPool *x509.CertPool, nextDialer ContextDialer) *ProxyDialer {
 	return &ProxyDialer{
 		address:                address,
 		tlsServerName:          tlsServerName,
 		fakeSNI:                fakeSNI,
 		auth:                   auth,
+		userAgent:              userAgent,
 		next:                   nextDialer,
 		intermediateWorkaround: intermediateWorkaround,
 		caPool:                 caPool,
@@ -118,6 +125,7 @@ func ProxyDialerFromURL(u *url.URL, next ContextDialer) (*ProxyDialer, error) {
 		WrapStringToCb(tlsServerName),
 		WrapStringToCb(tlsServerName),
 		auth,
+		nil,
 		false,
 		nil,
 		next), nil
@@ -128,6 +136,28 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 	case "tcp", "tcp4", "tcp6":
 	default:
 		return nil, errors.New("bad network specified for DialContext: only tcp is supported")
+	}
+
+	// The CONNECT request is rendered — and its target validated — before
+	// the node is contacted.
+	var authHeader, userAgent string
+	if d.auth != nil {
+		auth, err := d.auth()
+		if err != nil {
+			return nil, err
+		}
+		authHeader = auth
+	}
+	if d.userAgent != nil {
+		ua, err := d.userAgent()
+		if err != nil {
+			return nil, err
+		}
+		userAgent = ua
+	}
+	rawreq, err := tunnel.ConnectRequest(address, userAgent, authHeader)
+	if err != nil {
+		return nil, err
 	}
 
 	uAddress, err := d.address()
@@ -154,58 +184,19 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 		return nil, err
 	}
 	if uTLSServerName != "" {
-		// Custom cert verification logic:
-		// DO NOT send SNI extension of TLS ClientHello
-		// DO peer certificate verification against specified servername
-		conn = tls.Client(conn, &tls.Config{
-			ServerName:         fakeSNI,
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				opts := x509.VerifyOptions{
-					DNSName:       uTLSServerName,
-					Intermediates: x509.NewCertPool(),
-					Roots:         d.caPool,
-				}
-				waRequired := false
-				for _, cert := range cs.PeerCertificates[1:] {
-					opts.Intermediates.AddCert(cert)
-					if d.intermediateWorkaround && !waRequired &&
-						bytes.Compare(cert.AuthorityKeyId, missingLink.SubjectKeyId) == 0 {
-						waRequired = true
-					}
-				}
-				if waRequired {
-					opts.Intermediates.AddCert(missingLink)
-				}
-				_, err := cs.PeerCertificates[0].Verify(opts)
-				return err
-			},
+		// The browser's ClientHello to the upstream proxy: fakeSNI is what
+		// goes into the handshake (empty keeps the server name out of it),
+		// the certificate is always verified against the real server name.
+		tlsConn, err := chrometls.Default.Handshake(ctx, conn, chrometls.Options{
+			SNI:        fakeSNI,
+			VerifyName: uTLSServerName,
+			Roots:      d.caPool,
+			TuneVerify: d.tuneVerify,
 		})
-	}
-
-	req := &http.Request{
-		Method:     PROXY_CONNECT_METHOD,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		RequestURI: address,
-		Host:       address,
-		Header: http.Header{
-			PROXY_HOST_HEADER: []string{address},
-		},
-	}
-
-	if d.auth != nil {
-		auth, err := d.auth()
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set(PROXY_AUTHORIZATION_HEADER, auth)
-	}
-
-	rawreq, err := httputil.DumpRequest(req, false)
-	if err != nil {
-		return nil, err
+		conn = tlsConn
 	}
 
 	_, err = conn.Write(rawreq)
@@ -213,7 +204,7 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 		return nil, err
 	}
 
-	proxyResp, err := readResponse(conn, req)
+	proxyResp, err := readResponse(conn, &http.Request{Method: PROXY_CONNECT_METHOD})
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +223,21 @@ func (d *ProxyDialer) Dial(network, address string) (net.Conn, error) {
 
 func (d *ProxyDialer) Address() (string, error) {
 	return d.address()
+}
+
+// tuneVerify supplies the cross-signed intermediate some SurfEasy nodes
+// leave out of their chain: the node sends a certificate issued by the
+// USERTrust ECC authority whose own issuer is missing from the chain.
+func (d *ProxyDialer) tuneVerify(opts *x509.VerifyOptions, chain []*x509.Certificate) {
+	if !d.intermediateWorkaround {
+		return
+	}
+	for _, cert := range chain[1:] {
+		if bytes.Compare(cert.AuthorityKeyId, missingLink.SubjectKeyId) == 0 {
+			opts.Intermediates.AddCert(missingLink)
+			return
+		}
+	}
 }
 
 func readResponse(r io.Reader, req *http.Request) (*http.Response, error) {

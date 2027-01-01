@@ -46,12 +46,7 @@ func (d *PlaintextDialer) DialContext(ctx context.Context, network, address stri
 	if d.tlsServerName == "" {
 		return conn, nil
 	}
-
-	sni := d.tlsServerName
-	if d.hideSNI {
-		sni = ""
-	}
-	return handshakeChrome(ctx, conn, sni, d.tlsServerName, d.caPool)
+	return handshakeProxyTLS(ctx, conn, d.tlsServerName, d.hideSNI, d.caPool)
 }
 
 func (d *PlaintextDialer) Dial(network, address string) (net.Conn, error) {

@@ -85,6 +85,7 @@ type CLIArgs struct {
 	banCooldown                          time.Duration
 	logFile                              string
 	opera                                bool
+	operaHideSNI                         bool
 	operaCountry, operaSelection         string
 	operaRefresh, operaRefreshRetry      time.Duration
 }
@@ -119,6 +120,9 @@ func parseArgs() CLIArgs {
 	flag.DurationVar(&args.operaRefresh, "opera-refresh", opera.DefaultRefresh, "opera login refresh interval")
 	flag.DurationVar(&args.operaRefreshRetry, "opera-refresh-retry", opera.DefaultRefreshRetry,
 		"retry interval after a failed opera login refresh")
+	flag.BoolVar(&args.operaHideSNI, "opera-hide-sni", false,
+		"hide SNI in TLS sessions with SurfEasy's API and exit nodes, for networks that filter by server name. "+
+			"The API then presents a self-signed certificate and is not verified")
 	flag.StringVar(&args.proxyType, "proxy-type", "direct", "proxy type: direct or lum")
 	flag.StringVar(&args.resolver, "resolver", "https://cloudflare-dns.com/dns-query",
 		"DNS/DoH/DoT resolver to workaround Hola blocked hosts. "+
@@ -266,6 +270,7 @@ func run() int {
 		egress, err = opera.NewEgress(opera.Options{
 			Country:         args.operaCountry,
 			ServerSelection: args.operaSelection,
+			HideSNI:         args.operaHideSNI,
 			Underlying:      dialer,
 			CAPool:          caPool,
 			Logger:          operaLogger,
@@ -281,6 +286,8 @@ func run() int {
 		defer egress.Close()
 		dialer = egress
 		mainLogger.Info("Routing all traffic through Opera egress %s (geo %s)", egress.Endpoint(), args.operaCountry)
+		operaRelease, _ := surfclient.OperaVersion()
+		mainLogger.Info("SurfEasy sees Opera %s (User-Agent %q)", operaRelease, surfclient.OperaWindowsUA())
 	}
 
 	// list-countries doesn't need Chrome/extension version detection —
