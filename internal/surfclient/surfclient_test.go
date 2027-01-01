@@ -1,6 +1,7 @@
 package surfclient
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -8,16 +9,17 @@ import (
 	"testing"
 )
 
+// The UA comes from the library's Chrome-on-Windows profile and its Chrome
+// version moves with every surf release, so only the shape and the agreement
+// with ChromeProdVersion are asserted — never a literal version.
 func TestChromeWindowsUAMatchesImpersonate(t *testing.T) {
 	ua := ChromeWindowsUA()
-	if !strings.Contains(ua, "Chrome/150.") {
-		t.Fatalf("ChromeWindowsUA = %q, want Chrome/150", ua)
-	}
 	if !strings.Contains(ua, "Windows NT 10.0") {
 		t.Fatalf("ChromeWindowsUA = %q, want Windows", ua)
 	}
-	if got := ChromeProdVersion(); !strings.HasPrefix(got, "150.") {
-		t.Fatalf("ChromeProdVersion = %q, want 150.*", got)
+	ver := ChromeProdVersion()
+	if !strings.Contains(ua, "Chrome/"+ver+" ") {
+		t.Fatalf("ChromeProdVersion = %q, want the version carried by UA %q", ver, ua)
 	}
 }
 
@@ -36,25 +38,31 @@ func TestExtensionOriginHeaders(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	if got.Get("Origin") != HolaExtOrigin {
-		t.Errorf("Origin = %q, want %q", got.Get("Origin"), HolaExtOrigin)
+	// What a fetch from the Hola extension's service worker sends.
+	for name, want := range map[string]string{
+		"Origin":         HolaExtOrigin,
+		"Sec-Fetch-Site": "none",
+		"Sec-Fetch-Mode": "cors",
+		"Sec-Fetch-Dest": "empty",
+		"Accept":         "*/*",
+	} {
+		if got.Get(name) != want {
+			t.Errorf("%s = %q, want %q", name, got.Get(name), want)
+		}
 	}
-	if got.Get("Sec-Fetch-Site") != "none" {
-		t.Errorf("Sec-Fetch-Site = %q, want none", got.Get("Sec-Fetch-Site"))
+	// Navigation-only headers the profile adds for a GET must not survive.
+	for _, name := range []string{"Referer", "Upgrade-Insecure-Requests", "Sec-Fetch-User"} {
+		if got.Get(name) != "" {
+			t.Errorf("%s = %q, want absent", name, got.Get(name))
+		}
 	}
-	if got.Get("Sec-Fetch-Mode") != "cors" {
-		t.Errorf("Sec-Fetch-Mode = %q, want cors", got.Get("Sec-Fetch-Mode"))
+	// UA and sec-ch-ua are two halves of one identity: a mismatch is a bot tell.
+	ver := ChromeProdVersion()
+	if ua := got.Get("User-Agent"); !strings.Contains(ua, "Chrome/"+ver+" ") {
+		t.Errorf("User-Agent = %q, want Chrome/%s", ua, ver)
 	}
-	if got.Get("Sec-Fetch-Dest") != "empty" {
-		t.Errorf("Sec-Fetch-Dest = %q, want empty", got.Get("Sec-Fetch-Dest"))
-	}
-	if got.Get("Accept") != "*/*" {
-		t.Errorf("Accept = %q, want */*", got.Get("Accept"))
-	}
-	if got.Get("Referer") != "" {
-		t.Errorf("Referer = %q, want empty", got.Get("Referer"))
-	}
-	if ua := got.Get("User-Agent"); !strings.Contains(ua, "Chrome/150.") {
-		t.Errorf("User-Agent = %q, want Chrome/150", ua)
+	major := strings.SplitN(ver, ".", 2)[0]
+	if ch := got.Get("Sec-Ch-Ua"); !strings.Contains(ch, fmt.Sprintf(`v="%s"`, major)) {
+		t.Errorf("Sec-Ch-Ua = %q, want major version %s of the UA", ch, major)
 	}
 }

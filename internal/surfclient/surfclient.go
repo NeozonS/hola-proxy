@@ -1,5 +1,5 @@
 // Package surfclient produces *net/http.Client instances backed by
-// github.com/enetx/surf with Chrome browser impersonation enabled.
+// codeberg.org/enetx/surf with Chrome browser impersonation enabled.
 //
 // Using surf gives a modern TLS JA3 fingerprint, HTTP/2 settings and
 // browser-accurate header ordering — but the returned client is a standard
@@ -12,11 +12,11 @@ import (
 	"net/http"
 	"strings"
 
-	enethttp "github.com/enetx/http"
-	"github.com/enetx/surf"
-	"github.com/enetx/surf/header"
-	"github.com/enetx/surf/profiles"
-	"github.com/enetx/surf/profiles/chrome"
+	enethttp "codeberg.org/enetx/http"
+	"codeberg.org/enetx/surf"
+	"codeberg.org/enetx/surf/header"
+	"codeberg.org/enetx/surf/profiles"
+	"codeberg.org/enetx/surf/profiles/chrome"
 
 	"github.com/NeozonS/hola-proxy/internal/core"
 )
@@ -93,15 +93,21 @@ func New(opts Options) *http.Client {
 
 	if opts.ExtensionOrigin != "" {
 		origin := opts.ExtensionOrigin
-		// Impersonate SetHeaders is priority 0; run after it so we replace
-		// page-like Sec-Fetch-* / empty Origin with extension-SW values.
+		// The impersonation profile fills the missing headers before and after
+		// the request middlewares and keeps ownership of what it generated, so
+		// a value it owns (Sec-Fetch-Site for a trustworthy target, say) must
+		// be replaced through Request.SetHeaders, which marks the field as
+		// caller-owned; writing into Header directly is undone at the final
+		// layout. Deletions of navigation-only headers stick as they are.
 		builder = builder.With(func(req *surf.Request) error {
+			req.SetHeaders(map[string]string{
+				"Origin":              origin,
+				header.SEC_FETCH_SITE: "none",
+				header.SEC_FETCH_MODE: "cors",
+				header.SEC_FETCH_DEST: "empty",
+				"Accept":              "*/*",
+			})
 			h := req.GetRequest().Header
-			h.Set("Origin", origin)
-			h.Set(header.SEC_FETCH_SITE, "none")
-			h.Set(header.SEC_FETCH_MODE, "cors")
-			h.Set(header.SEC_FETCH_DEST, "empty")
-			h.Set("Accept", "*/*")
 			h.Del("Referer")
 			h.Del("Upgrade-Insecure-Requests")
 			h.Del(header.SEC_FETCH_USER)
