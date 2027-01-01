@@ -9,11 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strings"
-
-	utls "github.com/refraction-networking/utls"
 
 	"github.com/NeozonS/hola-proxy/internal/core"
 )
@@ -29,16 +26,20 @@ const (
 type ProxyDialer struct {
 	address       string
 	tlsServerName string
+	userAgent     string
 	auth          core.AuthProvider
 	next          core.ContextDialer
 	caPool        *x509.CertPool
 	hideSNI       bool
 }
 
-func NewProxyDialer(address, tlsServerName string, caPool *x509.CertPool, auth core.AuthProvider, hideSNI bool, nextDialer core.ContextDialer) *ProxyDialer {
+// NewProxyDialer creates a ProxyDialer. userAgent is sent with the CONNECT
+// request the way a browser does; empty omits the header.
+func NewProxyDialer(address, tlsServerName, userAgent string, caPool *x509.CertPool, auth core.AuthProvider, hideSNI bool, nextDialer core.ContextDialer) *ProxyDialer {
 	return &ProxyDialer{
 		address:       address,
 		tlsServerName: tlsServerName,
+		userAgent:     userAgent,
 		auth:          auth,
 		next:          nextDialer,
 		caPool:        caPool,
@@ -48,7 +49,7 @@ func NewProxyDialer(address, tlsServerName string, caPool *x509.CertPool, auth c
 
 // ProxyDialerFromURL turns http(s)://[user:pass@]host[:port] into a ProxyDialer.
 // Used for the -proxy chain flag.
-func ProxyDialerFromURL(u *url.URL, caPool *x509.CertPool, next core.ContextDialer) (*ProxyDialer, error) {
+func ProxyDialerFromURL(u *url.URL, caPool *x509.CertPool, userAgent string, next core.ContextDialer) (*ProxyDialer, error) {
 	host := u.Hostname()
 	port := u.Port()
 	tlsServerName := ""
@@ -78,7 +79,7 @@ func ProxyDialerFromURL(u *url.URL, caPool *x509.CertPool, next core.ContextDial
 			return authHeader
 		}
 	}
-	return NewProxyDialer(address, tlsServerName, caPool, auth, false, next), nil
+	return NewProxyDialer(address, tlsServerName, userAgent, caPool, auth, false, next), nil
 }
 
 func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -86,6 +87,11 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 	case "tcp", "tcp4", "tcp6":
 	default:
 		return nil, errors.New("bad network specified for DialContext: only tcp is supported")
+	}
+
+	rawreq, err := d.connectRequest(address)
+	if err != nil {
+		return nil, err
 	}
 
 	conn, err := d.next.DialContext(ctx, "tcp", d.address)
@@ -107,53 +113,18 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 		if d.hideSNI {
 			sni = ""
 		}
-		tlsConn := utls.UClient(conn, &utls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs utls.ConnectionState) error {
-				opts := x509.VerifyOptions{
-					DNSName:       d.tlsServerName,
-					Intermediates: x509.NewCertPool(),
-					Roots:         d.caPool,
-				}
-				for _, cert := range cs.PeerCertificates[1:] {
-					opts.Intermediates.AddCert(cert)
-				}
-				_, err := cs.PeerCertificates[0].Verify(opts)
-				return err
-			},
-		}, utls.HelloChrome_Auto)
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		tlsConn, err := handshakeChrome(ctx, conn, sni, d.tlsServerName, d.caPool)
+		if err != nil {
 			return nil, err
 		}
 		conn = tlsConn
 	}
 
-	req := &http.Request{
-		Method:     proxyConnectMethod,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		RequestURI: address,
-		Host:       address,
-		Header: http.Header{
-			proxyHostHeader: []string{address},
-		},
-	}
-
-	if d.auth != nil {
-		req.Header.Set(proxyAuthorizationHeader, d.auth())
-	}
-
-	rawreq, err := httputil.DumpRequest(req, false)
-	if err != nil {
-		return nil, err
-	}
 	if _, err := conn.Write(rawreq); err != nil {
 		return nil, err
 	}
 
-	proxyResp, err := readResponse(conn, req)
+	proxyResp, err := readResponse(conn, &http.Request{Method: proxyConnectMethod})
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +142,51 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 
 func (d *ProxyDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
+}
+
+// connectRequest renders the CONNECT request header for header in the order
+// Chrome sends it: request line, Host, Proxy-Connection, User-Agent and the
+// credentials last. Everything that lands in a header line is checked for
+// CR, LF and NUL so a crafted target can neither split the request nor
+// inject headers.
+func (d *ProxyDialer) connectRequest(address string) ([]byte, error) {
+	if !validHeaderField(address) {
+		return nil, errors.New("invalid CONNECT address")
+	}
+
+	var req strings.Builder
+	req.WriteString(proxyConnectMethod)
+	req.WriteByte(' ')
+	req.WriteString(address)
+	req.WriteString(" HTTP/1.1\r\n")
+	req.WriteString(proxyHostHeader)
+	req.WriteString(": ")
+	req.WriteString(address)
+	req.WriteString("\r\nProxy-Connection: keep-alive\r\n")
+	if d.userAgent != "" {
+		if !validHeaderField(d.userAgent) {
+			return nil, errors.New("invalid User-Agent")
+		}
+		req.WriteString("User-Agent: ")
+		req.WriteString(d.userAgent)
+		req.WriteString("\r\n")
+	}
+	if d.auth != nil {
+		authHeader := d.auth()
+		if !validHeaderField(authHeader) {
+			return nil, errors.New("invalid proxy authorization header")
+		}
+		req.WriteString(proxyAuthorizationHeader)
+		req.WriteString(": ")
+		req.WriteString(authHeader)
+		req.WriteString("\r\n")
+	}
+	req.WriteString("\r\n")
+	return []byte(req.String()), nil
+}
+
+func validHeaderField(s string) bool {
+	return !strings.ContainsAny(s, "\r\n\x00")
 }
 
 // readResponse drains bytes one at a time until \r\n\r\n, then parses the

@@ -76,6 +76,11 @@ type Client struct {
 // NewClient builds a Client. A single surf Session is kept for the process
 // lifetime so background_init and zgettunnels share cookies and TLS tickets.
 func NewClient(cfg Config) *Client {
+	// Pin the profile UA instead of leaving it implicit: the same string is
+	// also sent in the CONNECT requests to the fallback agents.
+	if cfg.UserAgent == "" {
+		cfg.UserAgent = surfclient.ChromeWindowsUA()
+	}
 	c := &Client{cfg: cfg}
 	c.http = surfclient.New(surfclient.Options{
 		Dialer:          cfg.Dialer,

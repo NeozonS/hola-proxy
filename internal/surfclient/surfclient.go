@@ -34,17 +34,15 @@ func ChromeWindowsUA() string {
 }
 
 // ChromeProdVersion is the dotted Chrome version taken from ChromeWindowsUA,
-// suitable as the Chrome Web Store `prodversion` query parameter.
+// suitable as the Chrome Web Store `prodversion` query parameter. It is
+// empty when the profile UA carries no Chrome version.
 func ChromeProdVersion() string {
 	ua := ChromeWindowsUA()
 	_, rest, ok := strings.Cut(ua, "Chrome/")
 	if !ok {
-		return "150.0.0.0"
+		return ""
 	}
 	ver, _, _ := strings.Cut(rest, " ")
-	if ver == "" {
-		return "150.0.0.0"
-	}
 	return ver
 }
 

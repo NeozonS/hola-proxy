@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net"
 
-	utls "github.com/refraction-networking/utls"
-
 	"github.com/NeozonS/hola-proxy/internal/core"
 )
 
@@ -53,27 +51,7 @@ func (d *PlaintextDialer) DialContext(ctx context.Context, network, address stri
 	if d.hideSNI {
 		sni = ""
 	}
-	tlsConn := utls.UClient(conn, &utls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		VerifyConnection: func(cs utls.ConnectionState) error {
-			opts := x509.VerifyOptions{
-				DNSName:       d.tlsServerName,
-				Intermediates: x509.NewCertPool(),
-				Roots:         d.caPool,
-			}
-			for _, cert := range cs.PeerCertificates[1:] {
-				opts.Intermediates.AddCert(cert)
-			}
-			_, err := cs.PeerCertificates[0].Verify(opts)
-			return err
-		},
-	}, utls.HelloChrome_Auto)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return tlsConn, nil
+	return handshakeChrome(ctx, conn, sni, d.tlsServerName, d.caPool)
 }
 
 func (d *PlaintextDialer) Dial(network, address string) (net.Conn, error) {

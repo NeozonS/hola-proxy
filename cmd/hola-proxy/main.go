@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	xproxy "golang.org/x/net/proxy"
@@ -135,6 +136,9 @@ func parseArgs() CLIArgs {
 	flag.Func("user-agent",
 		"override User-Agent. Default: Windows Chrome UA matching the TLS impersonate profile (do not set a newer Chrome than the JA3)",
 		func(s string) error {
+			if strings.ContainsAny(s, "\r\n\x00") {
+				return errors.New("User-Agent must not contain line breaks")
+			}
 			args.userAgent = &s
 			return nil
 		})
@@ -216,12 +220,20 @@ func run() int {
 		_ = tls.Config{RootCAs: caPool} // sanity check; consumed via hola.Config below
 	}
 
+	// The UA of the impersonated browser. Besides the API requests it goes out
+	// with every CONNECT this program issues, so it has to be settled before
+	// the base proxy dialer is built.
+	userAgent := surfclient.ChromeWindowsUA()
+	if args.userAgent != nil {
+		userAgent = *args.userAgent
+	}
+
 	proxyFromURLWrapper := func(u *url.URL, next xproxy.Dialer) (xproxy.Dialer, error) {
 		cdialer, ok := next.(core.ContextDialer)
 		if !ok {
 			return nil, errors.New("only context dialers are accepted")
 		}
-		return tunnel.ProxyDialerFromURL(u, caPool, cdialer)
+		return tunnel.ProxyDialerFromURL(u, caPool, userAgent, cdialer)
 	}
 
 	if args.proxy != "" {
@@ -301,9 +313,7 @@ func run() int {
 		}
 	}
 
-	userAgent := surfclient.ChromeWindowsUA()
 	if args.userAgent != nil {
-		userAgent = *args.userAgent
 		mainLogger.Warning("overriding impersonate User-Agent with %q; TLS/sec-ch-ua still follow Chrome %s",
 			userAgent, surfclient.ChromeProdVersion())
 	} else {
@@ -406,7 +416,7 @@ func run() int {
 	mainLogger.Info("Probing %d endpoints via CONNECT %s (timeout %s)...",
 		len(endpoints), endpointProbeTarget, probeTimeout)
 	endpoint, err := hola.PickFastest(probeCtx, mainLogger, endpoints, func(ctx context.Context, ep *hola.Endpoint) (time.Duration, error) {
-		d := tunnel.NewProxyDialer(ep.NetAddr(), ep.TLSName, caPool, auth, args.hideSNI, dialer)
+		d := tunnel.NewProxyDialer(ep.NetAddr(), ep.TLSName, userAgent, caPool, auth, args.hideSNI, dialer)
 		start := time.Now()
 		conn, derr := d.DialContext(ctx, "tcp", endpointProbeTarget)
 		if derr != nil {
@@ -421,7 +431,7 @@ func run() int {
 		return 5
 	}
 
-	handlerDialer := tunnel.NewProxyDialer(endpoint.NetAddr(), endpoint.TLSName, caPool, auth, args.hideSNI, dialer)
+	handlerDialer := tunnel.NewProxyDialer(endpoint.NetAddr(), endpoint.TLSName, userAgent, caPool, auth, args.hideSNI, dialer)
 	requestDialer := tunnel.NewPlaintextDialer(endpoint.NetAddr(), endpoint.TLSName, caPool, args.hideSNI, dialer)
 	mainLogger.Info("Endpoint: %s", endpoint.URL().String())
 	mainLogger.Info("Starting proxy server...")

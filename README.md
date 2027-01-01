@@ -10,7 +10,7 @@ Standalone Hola proxy client: starts a local HTTP proxy (`127.0.0.1:8080`) that 
 
 ### What it does
 
-- HTTP client with a Chrome TLS fingerprint and the headers of the Hola extension ([`enetx/surf`](https://codeberg.org/enetx/surf), `utls.HelloChrome_Auto`)
+- HTTP client and agent tunnels with the TLS fingerprint of current desktop Chrome; API requests carry the Hola extension's headers ([`enetx/surf`](https://codeberg.org/enetx/surf))
 - Picks the fastest Hola agent at startup; datacenter (`-proxy-type direct`) or residential (`-proxy-type lum`) exits
 - Ban-aware bootstrap: stable UUID, validated `-country`, every fallback mirror tried, automatic switch to another Opera exit on a ban
 - Embedded Opera VPN egress (`-opera`) for countries Hola geo-blocks, ported from Snawoot/opera-proxy
@@ -87,7 +87,7 @@ Exit codes: `0` ok, `2` usage, `3`–`5` bootstrap failed (listing, credentials,
 
 ### Что это
 
-- HTTP-клиент с TLS-отпечатком Chrome и заголовками расширения Hola ([`enetx/surf`](https://codeberg.org/enetx/surf), `utls.HelloChrome_Auto`)
+- HTTP-клиент и туннели до агентов — с TLS-отпечатком актуального desktop-Chrome; запросы к API несут заголовки расширения Hola ([`enetx/surf`](https://codeberg.org/enetx/surf))
 - При старте выбирается самый быстрый агент Hola; выходы — датацентровые (`-proxy-type direct`) или residential (`-proxy-type lum`)
 - Bootstrap, устойчивый к банам: стабильный UUID, проверка `-country`, обход всех fallback-зеркал, автоматический переход на другой exit Opera при бане
 - Встроенный egress через Opera VPN (`-opera`) для стран с гео-блоком Hola, порт Snawoot/opera-proxy

@@ -31,7 +31,7 @@ func (c *Client) httpClientWithProxy(agent *FallbackAgent) *http.Client {
 		return c.http
 	}
 	rootCAs := c.cfg.RootCAs
-	dialer := tunnel.NewProxyDialer(agent.NetAddr(), agent.Hostname(), rootCAs, nil, true, c.cfg.Dialer)
+	dialer := tunnel.NewProxyDialer(agent.NetAddr(), agent.Hostname(), c.cfg.UserAgent, rootCAs, nil, true, c.cfg.Dialer)
 	return surfclient.New(surfclient.Options{
 		Dialer:          dialer,
 		RootCAs:         rootCAs,
