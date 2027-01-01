@@ -10,13 +10,14 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+
+	"github.com/NeozonS/hola-proxy/internal/core"
 )
 
 const (
@@ -137,6 +138,12 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			conn.Close()
+		}
+	}()
 
 	uTLSServerName, err := d.tlsServerName()
 	if err != nil {
@@ -212,9 +219,10 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 	}
 
 	if proxyResp.StatusCode != http.StatusOK {
-		return nil, errors.New(fmt.Sprintf("bad response from upstream proxy server: %s", proxyResp.Status))
+		return nil, &core.UpstreamError{StatusCode: proxyResp.StatusCode, Status: proxyResp.Status}
 	}
 
+	ok = true
 	return conn, nil
 }
 

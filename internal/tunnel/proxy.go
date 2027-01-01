@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -164,7 +163,7 @@ func (d *ProxyDialer) DialContext(ctx context.Context, network, address string) 
 			proxyResp.Header.Get("X-Hola-Error") == "Forbidden Host" {
 			return nil, UpstreamBlockedError
 		}
-		return nil, fmt.Errorf("bad response from upstream proxy server: %s", proxyResp.Status)
+		return nil, &core.UpstreamError{StatusCode: proxyResp.StatusCode, Status: proxyResp.Status}
 	}
 	ok = true
 	return conn, nil

@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/NeozonS/hola-proxy/internal/random"
@@ -80,17 +82,14 @@ func (c *FallbackConfig) Clone() *FallbackConfig {
 	}
 }
 
-// fetchFallbackConfig downloads and decodes one of the encrypted fallback
-// configs from FALLBACK_CONF_URLS, picked at random. The encoding is a
-// "rotate-by-3-then-base64" obfuscation.
-func (c *Client) fetchFallbackConfig(ctx context.Context) (*FallbackConfig, error) {
-	client := c.httpClientWithProxy(nil)
-	url := fallbackConfURLs[rand.New(random.Source).Intn(len(fallbackConfURLs))]
-	confRaw, err := c.doReq(ctx, client, "", url, nil, nil)
-	if err != nil {
-		return nil, err
-	}
+// errExpiredFallbackConfig is returned for a config whose TTL has elapsed.
+// Hola keeps retired mirrors online for months without refreshing them, so an
+// expired config is a property of the mirror, not of the client clock.
+var errExpiredFallbackConfig = errors.New("fetched expired fallback config")
 
+// decodeFallbackConfig undoes the "rotate-by-3-then-base64" obfuscation of a
+// raw fallback config and decodes it. Expired configs are rejected.
+func decodeFallbackConfig(confRaw []byte) (*FallbackConfig, error) {
 	l := len(confRaw)
 	if l < 4 {
 		return nil, errors.New("bad response length from fallback conf URL")
@@ -108,10 +107,41 @@ func (c *Client) fetchFallbackConfig(ctx context.Context) (*FallbackConfig, erro
 		return nil, err
 	}
 	if fbc.Expired() {
-		return nil, errors.New("fetched expired fallback config")
+		return nil, errExpiredFallbackConfig
 	}
-	fbc.ShuffleAgents()
 	return fbc, nil
+}
+
+// fetchFallbackConfig downloads and decodes one of the encrypted fallback
+// configs from fallbackConfURLs. The list is walked in random order and every
+// URL is tried until one yields a fresh config: Hola rotates the mirrors
+// occasionally but keeps the retired ones online, and a single stale mirror
+// must not take the whole recovery mechanism down with it.
+func (c *Client) fetchFallbackConfig(ctx context.Context) (*FallbackConfig, error) {
+	urls := slices.Clone(fallbackConfURLs)
+	rand.New(random.Source).Shuffle(len(urls), func(i, j int) {
+		urls[i], urls[j] = urls[j], urls[i]
+	})
+	return c.fetchFallbackConfigFrom(ctx, c.httpClientWithProxy(nil), urls)
+}
+
+// fetchFallbackConfigFrom is fetchFallbackConfig over an explicit URL list, in
+// order. hc is the HTTP client used for the downloads.
+func (c *Client) fetchFallbackConfigFrom(ctx context.Context, hc *http.Client, urls []string) (*FallbackConfig, error) {
+	var errs []error
+	for _, u := range urls {
+		confRaw, err := c.doReq(ctx, hc, "", u, nil, nil)
+		if err == nil {
+			var fbc *FallbackConfig
+			fbc, err = decodeFallbackConfig(confRaw)
+			if err == nil {
+				fbc.ShuffleAgents()
+				return fbc, nil
+			}
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", u, err))
+	}
+	return nil, fmt.Errorf("no fresh fallback config from any URL: %w", errors.Join(errs...))
 }
 
 // GetFallbackProxies returns a cached fallback config, refreshing it from the

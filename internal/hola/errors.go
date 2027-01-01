@@ -3,6 +3,8 @@ package hola
 import (
 	"errors"
 	"strings"
+
+	"github.com/NeozonS/hola-proxy/internal/core"
 )
 
 var (
@@ -23,6 +25,25 @@ var (
 	// EmptyResponseError so generic empty-response handling keeps working.
 	NoLumPoolError = errors.New("no residential pool in this country")
 )
+
+// IsBanError reports whether err is one of Hola's ban verdicts (temporary or
+// permanent). Both follow the source IP rather than the user UUID.
+func IsBanError(err error) bool {
+	return errors.Is(err, TemporaryBanError) || errors.Is(err, PermanentBanError)
+}
+
+// IsExitFailure reports whether err means the egress path itself is unusable:
+// a Hola ban verdict (keyed to the exit IP) or a CONNECT refusal by the
+// upstream proxy — a SurfEasy node answering 500, a Hola agent refusing the
+// source country. Another exit is the remedy for both; retrying the same path
+// or walking the fallback agents through it is not.
+func IsExitFailure(err error) bool {
+	if IsBanError(err) {
+		return true
+	}
+	var ue *core.UpstreamError
+	return errors.As(err, &ue)
+}
 
 // TemplateLogin renders the basic-auth login string for a UUID. password is
 // the AgentKey from ZGetTunnelsResponse.

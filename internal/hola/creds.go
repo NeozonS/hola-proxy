@@ -30,14 +30,17 @@ func jitterDuration(d time.Duration) time.Duration {
 // Hola API while banned only extends the ban, so pacing is essential.
 func sleepBeforeBanRetry(logger *log.CondLogger, cooldown time.Duration) {
 	d := jitterDuration(cooldown)
-	logger.Warning("cooling down for %v before the next attempt to let the ban lift "+
-		"(frequent requests prolong the ban)...", d.Truncate(time.Second))
+	logger.Warning("cooling down for %v before the next attempt (frequent requests only "+
+		"prolong Hola's rate limiting)...", d.Truncate(time.Second))
 	time.Sleep(d)
 }
 
 // ensureTunnels drives Tunnels until it succeeds, applying ban-aware pacing:
 //   - the first ban response triggers a single re-identification (fresh
 //     UUID), in case only the UUID itself was banned;
+//   - with a BanEscape configured (Config), a ban is first answered by
+//     switching the egress path instead — every discovered path is tried once
+//     with a fresh UUID, and the fallback walk is skipped for bans;
 //   - subsequent ban responses trigger long cooldown sleeps instead of
 //     tight retry loops;
 //   - non-ban failures are returned to the caller.
@@ -68,10 +71,11 @@ func (c *Client) ensureTunnels(
 			if err != nil {
 				logger.Error("Configuration bootstrap error: %v. Retrying with the fallback mechanism...", err)
 				lastErr = err
-				// A missing residential pool is a property of the country,
-				// not of the network path: no fallback agent can change
-				// that verdict, so don't walk the fallback list.
-				return false, errors.Is(err, NoLumPoolError)
+				// Neither a missing residential pool nor an unusable egress (when
+				// another path is available) can be fixed by another fallback
+				// agent: the first is a property of the country, the second
+				// follows the source IP. Don't walk the fallback list then.
+				return false, errors.Is(err, NoLumPoolError) || (c.CanEscapeBan() && IsExitFailure(err))
 			}
 			tunnels = t
 			return true, false
@@ -81,6 +85,19 @@ func (c *Client) ensureTunnels(
 		}
 		if txRes {
 			return userUUID, tunnels, nil
+		}
+		// A ban verdict or a refused tunnel follows the egress, so another exit
+		// lifts it where another fallback agent cannot: switch the egress and
+		// retry at once. The identity is renewed as well: one request per
+		// attempt either way, and it also covers a UUID flagged by the rejected
+		// attempt. Only the exit changes, so this is not the same-IP
+		// registration burst the stable UUID is meant to avoid.
+		if IsExitFailure(lastErr) && c.EscapeBan() {
+			userUUID = NewUserUUID()
+			reidentified = true
+			logger.Warning("The current egress endpoint is unusable (%v); switched to another one, "+
+				"retrying with a fresh identity...", lastErr)
+			continue
 		}
 		switch {
 		case errors.Is(lastErr, PermanentBanError):
@@ -94,6 +111,7 @@ func (c *Client) ensureTunnels(
 				return userUUID, nil, PermanentBanError
 			}
 			sleepBeforeBanRetry(logger, banCooldown)
+			c.resetBanEscape()
 		case errors.Is(lastErr, TemporaryBanError):
 			if !reidentified {
 				logger.Warning("Hola reported a temporary ban for the current identity; " +
@@ -103,6 +121,16 @@ func (c *Client) ensureTunnels(
 				continue
 			}
 			sleepBeforeBanRetry(logger, banCooldown)
+			c.resetBanEscape()
+		case c.CanEscapeBan() && IsExitFailure(lastErr):
+			// Only reached with an escape configured (otherwise this is a
+			// plain bootstrap failure for the caller to report): every
+			// endpoint tried refused the tunnel, so pace like a ban instead of
+			// hammering a dead exit every init-retry-interval.
+			logger.Warning("Every egress endpoint tried refused the tunnel (%v); "+
+				"cooling down before trying them again", lastErr)
+			sleepBeforeBanRetry(logger, banCooldown)
+			c.resetBanEscape()
 		default:
 			// lastErr is the root cause; a fallback-mechanism failure (if
 			// any) is secondary and must not mask it.

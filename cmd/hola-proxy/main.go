@@ -111,7 +111,8 @@ func parseArgs() CLIArgs {
 			"Hammering the API while banned only extends the ban")
 	flag.StringVar(&args.logFile, "log-file", "", "append log output to this file (in addition to stderr)")
 	flag.BoolVar(&args.opera, "opera", false, "route all traffic through the embedded Opera VPN (SurfEasy) egress. "+
-		"Bypasses Hola source-country geo-blocks (e.g. RU/BY): Hola sees a shared Opera exit IP")
+		"Bypasses Hola source-country geo-blocks (e.g. RU/BY): Hola sees a shared Opera exit IP. "+
+		"When Hola bans the current exit, another one is tried automatically")
 	flag.StringVar(&args.operaCountry, "opera-country", "EU", "opera egress location: EU, AMERICA, ASIA or a country code")
 	flag.StringVar(&args.operaSelection, "opera-selection", "fastest", "opera endpoint selection policy: first, random or fastest")
 	flag.DurationVar(&args.operaRefresh, "opera-refresh", opera.DefaultRefresh, "opera login refresh interval")
@@ -247,8 +248,10 @@ func run() int {
 	// workaround for Hola's source-country geo-blocks (e.g. RU/BY). When
 	// -proxy is also set, it stays the first hop: SurfEasy API and upstream
 	// connections are dialed through it.
+	var egress *opera.Egress
 	if args.opera {
-		egress, err := opera.NewEgress(opera.Options{
+		var err error
+		egress, err = opera.NewEgress(opera.Options{
 			Country:         args.operaCountry,
 			ServerSelection: args.operaSelection,
 			Underlying:      dialer,
@@ -326,12 +329,19 @@ func run() int {
 		mainLogger.Warning("Detected latest extension version: %q. Pass -ext-ver parameter to skip resolve and speedup startup", args.extVer)
 	}
 
-	client := hola.NewClient(hola.Config{
+	// With -opera the client answers a ban verdict by switching to another
+	// SurfEasy exit (hola.BanEscape); without it the hook stays nil and the
+	// legacy ban handling applies.
+	clientCfg := hola.Config{
 		UserAgent: userAgent,
 		Dialer:    dialer,
 		RootCAs:   caPool,
 		ExtVer:    args.extVer,
-	})
+	}
+	if egress != nil {
+		clientCfg.BanEscape = egress
+	}
+	client := hola.NewClient(clientCfg)
 
 	if args.listCountries {
 		return printLumCountries(client, mainLogger, args.timeout)
@@ -487,7 +497,26 @@ func retryPolicy(retries int, retryInterval time.Duration, logger *applog.CondLo
 			}
 			logger.Warning("Action %q failed: %v", name, err)
 		}
-		logger.Critical("All attempts for action %q have failed. Last error: %v", name, err)
+		logger.Critical("All attempts for action %q have failed. Last error: %v%s", name, err, geoBlockHint(err))
 		return err
 	}
+}
+
+// geoBlockHint returns a hint when err is the 403 Hola answers to requests
+// from source countries it blocks; empty string otherwise. The verdict can
+// surface from either layer: an HTTP response of the Hola API
+// (hola.HTTPError) or a CONNECT refusal of a Hola agent
+// (core.UpstreamError) when the request went through a fallback agent.
+func geoBlockHint(err error) string {
+	var (
+		he *hola.HTTPError
+		ue *core.UpstreamError
+	)
+	forbidden := (errors.As(err, &he) && he.StatusCode == http.StatusForbidden) ||
+		(errors.As(err, &ue) && ue.StatusCode == http.StatusForbidden)
+	if !forbidden {
+		return ""
+	}
+	return " Hint: Hola refuses requests from this source country. Try -opera to egress via the embedded Opera VPN, " +
+		"or -proxy with an upstream in an allowed country."
 }
