@@ -1,8 +1,8 @@
 # hola-proxy
 
-Standalone Hola proxy client: starts a local HTTP proxy (`127.0.0.1:8080`) that tunnels traffic through a Hola node in the country of your choice. Fork of [Snawoot/hola-proxy](https://github.com/Snawoot/hola-proxy).
+Standalone Hola proxy client: starts a local HTTP proxy (`127.0.0.1:8080`) that tunnels traffic through a Hola node in the country of your choice. Fork of Snawoot/hola-proxy.
 
-Локальный HTTP-прокси (`127.0.0.1:8080`), который туннелирует трафик через выбранную страну Hola. Форк [Snawoot/hola-proxy](https://github.com/Snawoot/hola-proxy).
+Локальный HTTP-прокси (`127.0.0.1:8080`), который туннелирует трафик через выбранную страну Hola. Форк Snawoot/hola-proxy.
 
 [English](#english) · [Русский](#русский)
 
@@ -10,10 +10,10 @@ Standalone Hola proxy client: starts a local HTTP proxy (`127.0.0.1:8080`) that 
 
 ### What it does
 
-- HTTP client with a Chrome TLS fingerprint and the headers of the Hola extension ([`enetx/surf`](https://github.com/enetx/surf), `utls.HelloChrome_Auto`)
+- HTTP client with a Chrome TLS fingerprint and the headers of the Hola extension ([`enetx/surf`](https://codeberg.org/enetx/surf), `utls.HelloChrome_Auto`)
 - Picks the fastest Hola agent at startup; datacenter (`-proxy-type direct`) or residential (`-proxy-type lum`) exits
 - Ban-aware bootstrap: stable UUID, validated `-country`, every fallback mirror tried, automatic switch to another Opera exit on a ban
-- Embedded Opera VPN egress (`-opera`) for countries Hola geo-blocks, ported from [Snawoot/opera-proxy](https://github.com/Snawoot/opera-proxy)
+- Embedded Opera VPN egress (`-opera`) for countries Hola geo-blocks, ported from Snawoot/opera-proxy
 
 Your machine does not become part of the Hola network: no other users' traffic goes through you.
 
@@ -87,10 +87,10 @@ Exit codes: `0` ok, `2` usage, `3`–`5` bootstrap failed (listing, credentials,
 
 ### Что это
 
-- HTTP-клиент с TLS-отпечатком Chrome и заголовками расширения Hola ([`enetx/surf`](https://github.com/enetx/surf), `utls.HelloChrome_Auto`)
+- HTTP-клиент с TLS-отпечатком Chrome и заголовками расширения Hola ([`enetx/surf`](https://codeberg.org/enetx/surf), `utls.HelloChrome_Auto`)
 - При старте выбирается самый быстрый агент Hola; выходы — датацентровые (`-proxy-type direct`) или residential (`-proxy-type lum`)
 - Bootstrap, устойчивый к банам: стабильный UUID, проверка `-country`, обход всех fallback-зеркал, автоматический переход на другой exit Opera при бане
-- Встроенный egress через Opera VPN (`-opera`) для стран с гео-блоком Hola, порт [Snawoot/opera-proxy](https://github.com/Snawoot/opera-proxy)
+- Встроенный egress через Opera VPN (`-opera`) для стран с гео-блоком Hola, порт Snawoot/opera-proxy
 
 Ваша машина не становится частью сети Hola: чужой трафик через вас не ходит.
 
@@ -162,4 +162,4 @@ Hola временно банит exit'ы со слишком большим чи
 
 ## License / Лицензия
 
-MIT, see [LICENSE](./LICENSE). The Opera client is a port of [Snawoot/opera-proxy](https://github.com/Snawoot/opera-proxy) (MIT, [internal/opera/LICENSE](internal/opera/LICENSE)).
+MIT, see [LICENSE](./LICENSE). The Opera client is a port of Snawoot/opera-proxy (MIT, [internal/opera/LICENSE](internal/opera/LICENSE)).
